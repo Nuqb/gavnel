@@ -1863,21 +1863,20 @@ dependencies = [
 
 [[package]]
 name = "mini-cuda"
-version = "0.1.1"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21cb6faf1bbca050b34a3459c233c8dfef509587e60b4367e111cb8b51b5e1a2"
+checksum = "7c6585b42987f1f4e8505506ee99aa7b1048393b0efccdcfcded20a466269c15"
 dependencies = [
  "libloading 0.9.0",
  "log",
- "smallvec",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "mini-nvcodec"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "358bc0f8e8e6f75a500e0f9eae3df6dd9a8230405eb4d69d44df7e1cd7e75c2d"
+checksum = "2cae762ec96a433116f963d9d8c59300008cdb1cbc1ed4787f62c9e70ca4179c"
 dependencies = [
  "libloading 0.9.0",
  "log",
