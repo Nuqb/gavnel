@@ -86,46 +86,50 @@ fn streams(source: &Source) -> Result<(Option<IMFMediaType>, Vec<AudioTrack>)> {
     Ok((video, audio))
 }
 
-fn label_tracks(path: &Path, audio: &mut Vec<AudioTrack>) {
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let legacy = audio.len() == 3
-        && stem.split('_').any(|part| {
+/// Only sidecar data is needed before the playback engine reports its streams.
+pub struct TrackLabels {
+    legacy: bool,
+    labels: Vec<String>,
+}
+
+impl TrackLabels {
+    pub fn load(path: &Path) -> Self {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let legacy = stem.split('_').any(|part| {
             part.len() == 10
                 && part.as_bytes().get(4) == Some(&b'-')
                 && part.as_bytes().get(7) == Some(&b'-')
         });
-    if legacy {
-        for (track, label) in audio.iter_mut().zip(["Combined", "PC Audio", "Microphone"]) {
-            track.label = label.into();
-        }
+        let labels = std::fs::read(path.with_extension("tracks.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self { legacy, labels }
     }
-    if let Ok(bytes) = std::fs::read(path.with_extension("tracks.json"))
-        && let Ok(labels) = serde_json::from_slice::<Vec<String>>(&bytes)
-    {
-        for (track, label) in audio.iter_mut().zip(labels) {
-            track.label = label;
-        }
+
+    fn label(&self, index: usize, count: usize) -> Option<&str> {
+        self.labels.get(index).map(String::as_str).or_else(|| {
+            (self.legacy && count == 3).then(|| ["Combined", "PC Audio", "Microphone"][index])
+        })
     }
-    // The editor mixes the separate tracks itself, so it hides the stored mix.
-    if audio.len() > 1
-        && let Some(combined) = audio.iter().position(|track| track.label == "Combined")
-    {
-        audio.remove(combined);
+
+    pub fn combined_position(&self, count: usize) -> Option<usize> {
+        (0..count).find(|&index| count > 1 && self.label(index, count) == Some("Combined"))
     }
 }
 
-/// File-order position of the combined mix among the audio tracks, when the
-/// clip also has separate tracks.
-pub fn combined_audio_position(path: &Path) -> Result<Option<usize>> {
-    let (_, audio) = streams(&Source::open(path)?)?;
-    let mut separate = audio.clone();
-    label_tracks(path, &mut separate);
-    if separate.len() == audio.len() {
-        return Ok(None);
+fn label_tracks(path: &Path, audio: &mut Vec<AudioTrack>) {
+    let labels = TrackLabels::load(path);
+    let count = audio.len();
+    for (index, track) in audio.iter_mut().enumerate() {
+        if let Some(label) = labels.label(index, count) {
+            track.label = label.to_owned();
+        }
     }
-    Ok(audio
-        .iter()
-        .position(|track| !separate.iter().any(|kept| kept.index == track.index)))
+    // The editor mixes the separate tracks itself, so it hides the stored mix.
+    if let Some(combined) = labels.combined_position(count) {
+        audio.remove(combined);
+    }
 }
 
 fn markers(path: &Path) -> Result<Vec<(f64, String)>> {
@@ -174,6 +178,25 @@ mod tests {
         assert_eq!(audio_in_file_order(&[a, a, a, v]), [2, 1, 0]);
         assert_eq!(audio_in_file_order(&[a]), [0]);
     }
+    #[test]
+    fn playback_uses_sidecars_and_loaded_stream_count_without_opening_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game_2026-12-14_session.mp4");
+        let legacy = TrackLabels::load(&path);
+        assert_eq!(legacy.combined_position(3), Some(0));
+        assert_eq!(legacy.combined_position(2), None);
+        std::fs::write(
+            path.with_extension("tracks.json"),
+            r#"["PC Audio","Microphone","Combined"]"#,
+        )
+        .unwrap();
+        let labels = TrackLabels::load(&path);
+        assert_eq!(labels.combined_position(3), Some(2));
+        assert_eq!(labels.combined_position(2), None);
+        assert_eq!(labels.combined_position(1), None);
+        assert_eq!(labels.combined_position(0), None);
+    }
+
     #[test]
     fn editor_hides_combined_mix_whether_stored_first_or_last() {
         let dir = tempfile::tempdir().unwrap();

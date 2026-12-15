@@ -18,17 +18,18 @@ impl Player {
         rect.is_positive().then_some(rect)
     }
 
-    pub fn layout(&self, rect: egui::Rect, pixels: f32, visible: bool) -> Result<()> {
+    pub fn layout(&mut self, rect: egui::Rect, pixels: f32, visible: bool) -> Result<()> {
         self.layout_cropped(rect, pixels, visible, None)
     }
 
     pub fn layout_cropped(
-        &self,
+        &mut self,
         rect: egui::Rect,
         pixels: f32,
         visible: bool,
         crop: Option<[f64; 4]>,
     ) -> Result<()> {
+        self.poll_open();
         if self.duration() > 0.0 {
             self.start_selected_audio()?;
             if let Some(time) = self.pending_seek.take() {

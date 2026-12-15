@@ -118,6 +118,18 @@ impl Endpoint {
                 native_rate > 0,
                 "Audio device reported an invalid sample rate"
             );
+            let flags = AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+                | if input {
+                    0
+                } else {
+                    AUDCLNT_STREAMFLAGS_LOOPBACK
+                };
+            Self::start(client, native_rate, flags)
+        }
+    }
+
+    pub(super) fn start(client: IAudioClient, native_rate: u32, flags: u32) -> Result<Self> {
+        unsafe {
             let format = WAVEFORMATEX {
                 wFormatTag: 3,
                 nChannels: 2,
@@ -127,13 +139,7 @@ impl Endpoint {
                 wBitsPerSample: 32,
                 cbSize: 0,
             };
-            let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
-                | if input {
-                    0
-                } else {
-                    AUDCLNT_STREAMFLAGS_LOOPBACK
-                };
+            let flags = flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &format, None)?;
             let capture: IAudioCaptureClient = client.GetService()?;
             client.Start()?;

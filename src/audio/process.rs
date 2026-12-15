@@ -1,4 +1,4 @@
-//! Process-tree loopback. No endpoint fallback: missing apps produce silence.
+//! Process-tree loopback. Selected apps are always include-only.
 use super::*;
 use std::mem::ManuallyDrop;
 use windows::{
@@ -94,82 +94,77 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activation_Impl {
 }
 impl Endpoint {
     pub(super) fn open_process(pid: u32) -> Result<Self> {
+        Self::process_loopback(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
+    }
+
+    pub(super) fn excluding_gavnel() -> Result<Self> {
+        Self::process_loopback(
+            std::process::id(),
+            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        )
+    }
+
+    fn process_loopback(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<Self> {
         anyhow::ensure!(
             crate::platform::application_audio_supported(),
             "Application audio capture requires Windows 11."
         );
-        unsafe {
-            let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
-                ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-                Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
-                    ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                        TargetProcessId: pid,
-                        ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-                    },
+        let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: pid,
+                    ProcessLoopbackMode: mode,
                 },
-            };
-            // The blob borrows stack storage. PROPVARIANT's generated Drop would
-            // otherwise call PropVariantClear and free that borrowed pointer.
-            let variant = ManuallyDrop::new(PROPVARIANT {
-                Anonymous: PROPVARIANT_0 {
-                    Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
-                        vt: VT_BLOB,
-                        Anonymous: PROPVARIANT_0_0_0 {
-                            blob: BLOB {
-                                cbSize: std::mem::size_of_val(&params) as u32,
-                                pBlobData: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS)
-                                    .cast(),
-                            },
+            },
+        };
+        // Leave time to start device capture before the mixer's backlog limit.
+        let timeout = if mode == PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE {
+            Duration::from_millis(750)
+        } else {
+            Duration::from_secs(3)
+        };
+        let client = activate(&mut params, timeout)?;
+        Self::start(client, 48_000, AUDCLNT_STREAMFLAGS_LOOPBACK)
+    }
+}
+
+fn activate(params: &mut AUDIOCLIENT_ACTIVATION_PARAMS, timeout: Duration) -> Result<IAudioClient> {
+    unsafe {
+        // The blob borrows stack storage. PROPVARIANT's generated Drop would
+        // otherwise call PropVariantClear and free that borrowed pointer.
+        let variant = ManuallyDrop::new(PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                    vt: VT_BLOB,
+                    Anonymous: PROPVARIANT_0_0_0 {
+                        blob: BLOB {
+                            cbSize: std::mem::size_of_val(params) as u32,
+                            pBlobData: (params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast(),
                         },
-                        ..Default::default()
-                    }),
-                },
-            });
-            let (tx, rx) = crossbeam_channel::bounded(1);
-            let completion: IActivateAudioInterfaceCompletionHandler =
-                Activation { ready: tx }.into();
-            let operation = ActivateAudioInterfaceAsync(
-                VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-                &IAudioClient::IID,
-                Some(&*variant),
-                &completion,
-            )?;
-            rx.recv_timeout(Duration::from_secs(3))
-                .context("Application audio activation timed out")?;
-            let mut status = HRESULT(0);
-            let mut unknown = None;
-            operation.GetActivateResult(&mut status, &mut unknown)?;
-            status.ok()?;
-            let client: IAudioClient = unknown
-                .context("Application audio activation returned no client")?
-                .cast()?;
-            let format = WAVEFORMATEX {
-                wFormatTag: 3,
-                nChannels: 2,
-                nSamplesPerSec: 48_000,
-                nAvgBytesPerSec: 384_000,
-                nBlockAlign: 8,
-                wBitsPerSample: 32,
-                cbSize: 0,
-            };
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                1_000_000,
-                0,
-                &format,
-                None,
-            )?;
-            let capture: IAudioCaptureClient = client.GetService()?;
-            client.Start()?;
-            Ok(Self {
-                client,
-                capture,
-                segments: VecDeque::new(),
-                timeline: CaptureTimeline::new(48_000),
-                trace: None,
-            })
-        }
+                    },
+                    ..Default::default()
+                }),
+            },
+        });
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let completion: IActivateAudioInterfaceCompletionHandler = Activation { ready: tx }.into();
+        let operation = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*variant),
+            &completion,
+        )?;
+        rx.recv_timeout(timeout)
+            .context("Application audio activation timed out")?;
+        let mut status = HRESULT(0);
+        let mut unknown = None;
+        operation.GetActivateResult(&mut status, &mut unknown)?;
+        status.ok()?;
+        let client: IAudioClient = unknown
+            .context("Application audio activation returned no client")?
+            .cast()?;
+        Ok(client)
     }
 }
 #[cfg(test)]
@@ -242,19 +237,30 @@ mod integration {
         let mut excluded = spawn(880);
         let clock = Clock::new().unwrap();
         let mut endpoint = Endpoint::open_process(selected.id()).unwrap();
+        let mut except = Endpoint::process_loopback(
+            excluded.id(),
+            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        )
+        .unwrap();
         let started = Instant::now();
-        let mut samples = Vec::new();
+        let mut include_samples = Vec::new();
+        let mut exclude_samples = Vec::new();
         while started.elapsed() < Duration::from_millis(2400) {
-            endpoint.read(&clock).unwrap();
-            for segment in endpoint.segments.drain(..) {
-                samples.extend(segment.frames.into_iter().map(|s| s[0] as f64));
+            for (source, samples) in [
+                (&mut endpoint, &mut include_samples),
+                (&mut except, &mut exclude_samples),
+            ] {
+                source.read(&clock).unwrap();
+                for segment in source.segments.drain(..) {
+                    samples.extend(segment.frames.into_iter().map(|s| s[0] as f64));
+                }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        drop(endpoint);
+        drop((endpoint, except));
         selected.wait().unwrap();
         excluded.wait().unwrap();
-        let amplitude = |frequency: f64| {
+        let amplitude = |samples: &[f64], frequency: f64| {
             let (mut re, mut im) = (0.0, 0.0);
             for (i, sample) in samples.iter().enumerate() {
                 let phase = std::f64::consts::TAU * frequency * i as f64 / 48000.0;
@@ -263,11 +269,13 @@ mod integration {
             }
             (re * re + im * im).sqrt()
         };
-        assert!(samples.len() > 48000, "No process audio arrived");
-        assert!(
-            amplitude(440.0) > amplitude(880.0) * 10.0,
-            "Excluded application leaked into capture"
-        );
+        for samples in [include_samples, exclude_samples] {
+            assert!(samples.len() > 48000, "No process audio arrived");
+            assert!(
+                amplitude(&samples, 440.0) > amplitude(&samples, 880.0) * 10.0,
+                "Expected the 440 Hz application without the 880 Hz application"
+            );
+        }
         unsafe {
             CoUninitialize();
         }

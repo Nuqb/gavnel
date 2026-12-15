@@ -1,6 +1,7 @@
 mod layout;
 pub(crate) mod overlay;
-use anyhow::{Context, Result};
+mod source;
+use anyhow::Result;
 use eframe::egui;
 use std::{
     path::PathBuf,
@@ -52,11 +53,67 @@ impl Drop for Foundation {
         }
     }
 }
-struct VideoWindow(HWND);
+// The window procedure borrows this stable address until DestroyWindow returns.
+struct VideoWindow(HWND, Box<AtomicBool>);
 impl Drop for VideoWindow {
     fn drop(&mut self) {
         unsafe {
             let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
+impl VideoWindow {
+    fn create(parent: HWND) -> Result<Self> {
+        unsafe {
+            let instance = HINSTANCE(GetWindowLongPtrW(parent, GWLP_HINSTANCE) as _);
+            let class = w!("Gavnel.VideoSurface");
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(video_window_proc),
+                hInstance: instance,
+                lpszClassName: class,
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                ..Default::default()
+            });
+            let window = VideoWindow(
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    class,
+                    w!(""),
+                    WS_CHILD | WS_CLIPSIBLINGS,
+                    0,
+                    0,
+                    1,
+                    1,
+                    Some(parent),
+                    None,
+                    Some(instance),
+                    None,
+                )?,
+                Box::new(AtomicBool::new(false)),
+            );
+            SetWindowLongPtrW(
+                window.0,
+                GWLP_USERDATA,
+                (&*window.1 as *const AtomicBool) as isize,
+            );
+            Ok(window)
+        }
+    }
+
+    fn engine(&self, events: IMFMediaEngineNotify) -> Result<IMFMediaEngineEx> {
+        unsafe {
+            let factory: IMFMediaEngineClassFactory =
+                CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
+            let mut attrs = None;
+            MFCreateAttributes(&mut attrs, 3)?;
+            let attrs = attrs.unwrap();
+            attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &events)?;
+            attrs.SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, self.0.0 as u64)?;
+            let engine = factory.CreateInstance(0, &attrs)?;
+            let engine: IMFMediaEngineEx = engine.cast()?;
+            engine.SetAutoPlay(false)?;
+            Ok(engine)
         }
     }
 }
@@ -67,7 +124,6 @@ pub struct Player {
     engine: IMFMediaEngineEx,
     window: VideoWindow,
     window_rect: std::cell::Cell<egui::Rect>,
-    clicked: Box<AtomicBool>,
     _foundation: Foundation,
     pub path: PathBuf,
     pub bookmarks: Vec<f64>,
@@ -76,9 +132,9 @@ pub struct Player {
     pub seek_preview: Option<f64>,
     error: Arc<AtomicU32>,
     pending_seek: std::cell::Cell<Option<f64>>,
-    /// File-order position of the combined mix to select once loaded; playback
-    /// starts after the selection.
-    pending_audio: std::cell::Cell<Option<usize>>,
+    opening: Option<crossbeam_channel::Receiver<Result<source::Prepared>>>,
+    open_error: Option<String>,
+    pending_audio: Option<crate::media::TrackLabels>,
     autoplay: std::cell::Cell<bool>,
     first_frame: Arc<AtomicBool>,
 }
@@ -92,35 +148,8 @@ impl Player {
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
             let foundation = Foundation;
-            let instance = HINSTANCE(GetWindowLongPtrW(parent, GWLP_HINSTANCE) as _);
-            let class = w!("Gavnel.VideoSurface");
-            let _ = RegisterClassW(&WNDCLASSW {
-                lpfnWndProc: Some(video_window_proc),
-                hInstance: instance,
-                lpszClassName: class,
-                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-                ..Default::default()
-            });
-            let window = VideoWindow(CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                class,
-                w!(""),
-                WS_CHILD | WS_CLIPSIBLINGS,
-                0,
-                0,
-                1,
-                1,
-                Some(parent),
-                None,
-                Some(instance),
-                None,
-            )?);
-            let clicked = Box::new(AtomicBool::new(false));
-            SetWindowLongPtrW(
-                window.0,
-                GWLP_USERDATA,
-                (&*clicked as *const AtomicBool) as isize,
-            );
+            let window = VideoWindow::create(parent)?;
+            let opening = source::prepare(path.clone(), ctx.clone())?;
             let error = Arc::new(AtomicU32::new(0));
             let first_frame = Arc::new(AtomicBool::new(false));
             let events: IMFMediaEngineNotify = Events {
@@ -130,45 +159,29 @@ impl Player {
                 first_frame: first_frame.clone(),
             }
             .into();
-            let factory: IMFMediaEngineClassFactory =
-                CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-            let mut attrs = None;
-            MFCreateAttributes(&mut attrs, 3)?;
-            let attrs = attrs.unwrap();
-            attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &events)?;
-            attrs.SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, window.0.0 as u64)?;
-            let engine = factory.CreateInstance(0, &attrs)?;
-            let engine: IMFMediaEngineEx = engine.cast()?;
-            // Windows defaults to the last audio track; clips with separate
-            // tracks select the combined mix before playback starts.
-            let pending_audio = crate::media::combined_audio_position(&path).ok().flatten();
-            engine.SetAutoPlay(pending_audio.is_none())?;
-            let absolute =
-                std::fs::canonicalize(&path).context("This clip is no longer available")?;
-            let absolute = absolute.to_string_lossy();
-            let source = absolute.strip_prefix("\\\\?\\").unwrap_or(&absolute);
-            engine.SetSource(&BSTR::from(source))?;
+            let engine = window.engine(events)?;
             Ok(Self {
                 engine,
                 window,
                 window_rect: std::cell::Cell::new(egui::Rect::NOTHING),
-                clicked,
                 _foundation: foundation,
-                bookmarks: crate::bookmarks::load(&path)?,
+                bookmarks: Vec::new(),
                 path,
                 volume: 1.0,
                 muted: false,
                 seek_preview: None,
                 error,
                 pending_seek: std::cell::Cell::new(None),
-                pending_audio: std::cell::Cell::new(pending_audio),
+                opening: Some(opening),
+                open_error: None,
+                pending_audio: None,
                 autoplay: std::cell::Cell::new(true),
                 first_frame,
             })
         }
     }
     pub fn take_click(&self) -> bool {
-        self.clicked.swap(false, Ordering::Relaxed)
+        self.window.1.swap(false, Ordering::Relaxed)
     }
     pub fn ready(&self) -> bool {
         self.first_frame.load(Ordering::Acquire)
@@ -186,7 +199,14 @@ impl Player {
     pub fn ended(&self) -> bool {
         unsafe { self.engine.IsEnded().as_bool() }
     }
+    fn starting(&self) -> bool {
+        self.opening.is_some() || self.pending_audio.is_some()
+    }
     pub fn play(&self) -> Result<()> {
+        self.autoplay.set(true);
+        if self.starting() {
+            return Ok(());
+        }
         unsafe {
             self.engine.Play()?;
         }
@@ -194,23 +214,27 @@ impl Player {
     }
     pub fn pause(&self) -> Result<()> {
         self.autoplay.set(false);
+        if self.starting() {
+            return Ok(());
+        }
         unsafe {
             self.engine.Pause()?;
         }
         Ok(())
     }
     pub fn toggle(&self) -> Result<()> {
-        unsafe {
-            if self.paused() || self.ended() {
-                if self.ended() {
-                    self.seek(0.0)?;
-                }
-                self.engine.Play()?;
-            } else {
-                self.engine.Pause()?;
-            }
+        if self.starting() {
+            self.autoplay.set(!self.autoplay.get());
+            return Ok(());
         }
-        Ok(())
+        if self.ended() {
+            self.seek(0.0)?;
+            self.play()
+        } else if self.paused() {
+            self.play()
+        } else {
+            self.pause()
+        }
     }
     pub fn seek(&self, seconds: f64) -> Result<()> {
         if self.duration() <= 0.0 {
@@ -225,11 +249,11 @@ impl Player {
     }
     /// Selects the loaded clip's combined mix, then starts playback. A failed
     /// selection keeps Windows' default track rather than blocking playback.
-    fn start_selected_audio(&self) -> Result<()> {
-        let Some(position) = self.pending_audio.take() else {
+    fn start_selected_audio(&mut self) -> Result<()> {
+        let Some(labels) = self.pending_audio.take() else {
             return Ok(());
         };
-        let _ = self.select_audio(position);
+        let _ = self.select_audio(&labels);
         if self.autoplay.get() {
             unsafe {
                 self.engine.Play()?;
@@ -237,7 +261,7 @@ impl Player {
         }
         Ok(())
     }
-    fn select_audio(&self, position: usize) -> Result<()> {
+    fn select_audio(&self, labels: &crate::media::TrackLabels) -> Result<()> {
         unsafe {
             let majors = (0..self.engine.GetNumberOfStreams()?)
                 .map(|index| {
@@ -248,9 +272,10 @@ impl Player {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let audio = crate::media::audio_in_file_order(&majors);
-            let target = *audio
-                .get(position)
-                .context("Combined audio track not found")?;
+            let Some(position) = labels.combined_position(audio.len()) else {
+                return Ok(());
+            };
+            let target = audio[position];
             for index in audio {
                 self.engine.SetStreamSelection(index, index == target)?;
             }
@@ -266,6 +291,9 @@ impl Player {
         Ok(())
     }
     pub fn error(&self) -> Option<String> {
+        if let Some(error) = &self.open_error {
+            return Some(error.clone());
+        }
         let error = self.error.load(Ordering::Relaxed);
         (error!=0).then(||format!("This clip could not be played (Windows media error 0x{error:08X}). Try opening it in your default player."))
     }
@@ -318,12 +346,37 @@ mod tests {
     #[test]
     #[ignore = "requires Windows media playback; verifies native playback in an invisible test window"]
     fn native_playback_seeks_pauses_and_resumes() {
+        check_playback(false, false);
+    }
+    #[test]
+    #[ignore = "requires Windows media playback and a playback device"]
+    fn native_playback_selects_combined_audio() {
+        check_playback(true, false);
+    }
+    #[test]
+    #[ignore = "requires Windows playback and the local FFmpeg fixture generator"]
+    fn native_playback_long_clip() {
+        check_playback(false, true);
+    }
+    fn check_playback(audio: bool, long: bool) {
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
         }
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("native.mp4");
-        crate::media::self_test_fixture(&path).unwrap();
+        let mut path = dir.path().join("native.mp4");
+        crate::media::self_test_fixture(&path, audio).unwrap();
+        if long {
+            let output = dir.path().join("two-hours.mp4");
+            let status = crate::media::tests::reference_command()
+                .args(["-v", "error", "-stream_loop", "3599", "-i"])
+                .arg(&path)
+                .args(["-c", "copy"])
+                .arg(&output)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            path = output;
+        }
         unsafe {
             let class = w!("Gavnel.NativePlaybackTest");
             let instance = HINSTANCE(
@@ -353,20 +406,25 @@ mod tests {
                     None,
                 )
                 .unwrap(),
+                Box::new(AtomicBool::new(false)),
             );
-            let player = Player::new(
+            let start = std::time::Instant::now();
+            let mut player = Player::new(
                 path,
                 parent.0,
                 egui::Context::default(),
                 Arc::new(AtomicBool::new(false)),
             )
             .unwrap();
+            let setup = start.elapsed();
             assert_eq!(
                 GetWindowLongW(player.window.0, GWL_STYLE) as u32 & WS_VISIBLE.0,
                 0
             );
+            assert!(player.starting());
             player.seek(0.75).unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut first_frame = None;
             while player.position() < 0.85 && std::time::Instant::now() < deadline {
                 pump();
                 player
@@ -377,7 +435,17 @@ mod tests {
                         Some([0.2, 0.2, 0.4, 0.5]),
                     )
                     .unwrap();
+                if player.ready() {
+                    first_frame.get_or_insert_with(|| start.elapsed());
+                }
                 std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            eprintln!(
+                "Duration {} s, player setup {setup:?}, first frame {first_frame:?}",
+                player.duration()
+            );
+            if long {
+                assert!(player.duration() > 7100.0);
             }
             assert!(player.error().is_none(), "{:?}", player.error());
             assert!(
@@ -392,6 +460,11 @@ mod tests {
                 player.position() >= 0.75,
                 "Deferred start seek did not apply"
             );
+            if audio {
+                assert!(player.engine.GetStreamSelection(1).unwrap().as_bool());
+                assert!(!player.engine.GetStreamSelection(2).unwrap().as_bool());
+                assert!(!player.engine.GetStreamSelection(3).unwrap().as_bool());
+            }
             player.pause().unwrap();
             let position = player.position();
             for _ in 0..6 {

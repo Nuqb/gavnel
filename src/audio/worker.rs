@@ -38,7 +38,7 @@ pub(super) fn run(
     };
     let mut pc_encoder = stream_encoder(Stream::Desktop)?;
     let mut mic_encoder = stream_encoder(Stream::Microphone)?;
-    let mut desktop = HashMap::new();
+    let mut desktop = desktop::Desktop::new(&settings);
     let mut apps: HashMap<u32, (String, Endpoint)> = HashMap::new();
     let names = settings.application_names();
     let mut app_encoders = Vec::new();
@@ -47,7 +47,6 @@ pub(super) fn run(
             app_encoders.push((name.clone(), encoder));
         }
     }
-    let mut failed = HashSet::new();
     let mut mic = None;
     let mut processor = crate::microphone::MicrophoneProcessor::new(&settings);
     let mut retry = Instant::now() - Duration::from_secs(3);
@@ -74,41 +73,7 @@ pub(super) fn run(
                     }
                 }
             }
-            if settings.desktop_audio && !settings.application_audio() {
-                match enumerate_devices(false) {
-                    Ok(mut devices) => {
-                        if let Some(ids) = &settings.output_devices
-                            && settings.audio_mode()
-                                == crate::config::AudioCaptureMode::SelectedDevices
-                        {
-                            devices.retain(|device| ids.contains(&device.id));
-                        }
-                        let errors =
-                            refresh_outputs(&mut desktop, &devices, |id| Endpoint::open(false, id));
-                        let currently_failed: HashSet<_> =
-                            errors.iter().map(|(id, _)| id.clone()).collect();
-                        for (id, error) in errors {
-                            if !failed.contains(&id) {
-                                let _ = warnings.try_send(error);
-                            }
-                        }
-                        if devices.is_empty() && !failed.contains("no-output") {
-                            let _ = warnings.try_send("No PC playback device is available; reconnect a speaker or headset. Retrying automatically.".into());
-                        }
-                        failed = currently_failed;
-                        if devices.is_empty() {
-                            failed.insert("no-output".into());
-                        }
-                    }
-                    Err(error) => {
-                        if failed.insert("enumeration".into()) {
-                            let _ = warnings.try_send(format!(
-                                "Could not find PC audio devices; retrying: {error:#}"
-                            ));
-                        }
-                    }
-                }
-            }
+            desktop.refresh(&settings, &warnings);
             if settings.microphone && mic.is_none() {
                 match Endpoint::open(true, &settings.input_device) {
                     Ok(endpoint) => {
@@ -123,14 +88,7 @@ pub(super) fn run(
             }
         }
         apps.retain(|_, (_, endpoint)| endpoint.read(&clock).is_ok());
-        desktop.retain(|_, endpoint| match endpoint.read(&clock) {
-            Ok(()) => true,
-            Err(error) => {
-                let _ =
-                    warnings.try_send(format!("PC audio device changed; reconnecting: {error}"));
-                false
-            }
-        });
+        desktop.read(&clock, &warnings);
         if let Some(endpoint) = &mut mic
             && let Err(error) = endpoint.read(&clock)
         {
@@ -146,9 +104,7 @@ pub(super) fn run(
         }
         while position + 1024 <= ready {
             let mut mix = [[0.0f32; 2]; 1024];
-            for endpoint in desktop.values_mut() {
-                endpoint.mix(position as i64, &mut mix, settings.desktop_volume, None);
-            }
+            desktop.mix(position, &mut mix, settings.desktop_volume, &clock);
             if settings.application_audio() {
                 for name in &names {
                     let mut app_mix = [[0.0f32; 2]; 1024];

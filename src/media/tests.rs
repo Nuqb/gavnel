@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
-// Only the opt-in OCR image fixture uses an external reference generator.
+// Only opt-in fixtures use an external reference generator.
 // This helper is absent from the shipped application.
 pub(crate) fn reference_command() -> std::process::Command {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("work/media/bin/ffmpeg.exe");

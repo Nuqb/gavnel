@@ -1,5 +1,7 @@
 mod aac;
 mod capture;
+pub(crate) mod chime;
+mod desktop;
 mod diagnostics;
 mod mic_test;
 pub mod process;

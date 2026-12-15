@@ -181,8 +181,8 @@ impl Gavnel {
             }
         }
     }
-    fn clip_save_overlays(&self, ctx: &egui::Context) {
-        let Some(player) = &self.player else {
+    fn clip_save_overlays(&mut self, ctx: &egui::Context) {
+        let Some(player) = &mut self.player else {
             return;
         };
         let Some(rect) =

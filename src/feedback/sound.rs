@@ -1,5 +1,5 @@
 //! Local notification PCM generation.
-pub(super) fn chime(volume: f32) -> Vec<u8> {
+pub(crate) fn chime(volume: f32) -> Vec<u8> {
     const RATE: u32 = 48_000;
     let samples = RATE * 3 / 10;
     let bytes = samples * 2;
@@ -19,7 +19,7 @@ pub(super) fn chime(volume: f32) -> Vec<u8> {
     for i in 0..samples {
         let t = i as f32 / RATE as f32;
         let mut value = 0.0;
-        for (start, frequency, duration) in [(0.0, 659.25, 0.18), (0.10, 987.77, 0.20)] {
+        for (start, frequency, duration) in crate::audio::chime::NOTES {
             let local = t - start;
             if (0.0..duration).contains(&local) {
                 let envelope = (local / 0.012)

@@ -5,7 +5,7 @@ use crate::config::ClipFeedback;
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use paint::draw;
-use sound::chime;
+pub(crate) use sound::chime;
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -360,11 +360,15 @@ impl State {
                 // before replacing it, and keep the new buffer alive on this thread.
                 let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
                 self.sound = chime(preferences.volume);
-                let _ = PlaySoundW(
+                if PlaySoundW(
                     PCWSTR(self.sound.as_ptr().cast()),
                     None,
                     SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-                );
+                )
+                .as_bool()
+                {
+                    crate::audio::chime::played();
+                }
             }
         }
         if preferences.notification {

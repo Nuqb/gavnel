@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.3.13
+
+- Show a dismissible update banner with a shortcut to the update controls.
+- Open Library clips without a second video probe. Load bookmarks and track labels in the background and show a spinner until the first frame arrives.
+- Exclude Gavnel playback from All PC audio on Windows 11. Suppress notification tones during device capture and on Windows 10.
+
 ## 0.3.12
 
 - Animate remaining Library clips into place after a deletion and confirm it with a brief toast. Deleted clips no longer reappear from an in-flight library scan and are removed from the montage selection.

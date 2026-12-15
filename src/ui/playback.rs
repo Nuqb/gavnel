@@ -161,13 +161,12 @@ impl Gavnel {
         let (surface, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         ui.painter().rect_filled(surface, 8.0, Color32::BLACK);
         let video = surface;
-        let error = player.error();
         ui.ctx()
             .data_mut(|data| data.insert_temp(egui::Id::unique("video-layout-rect"), video));
         if let Err(error) = player.layout(
             video,
             ui.ctx().pixels_per_point(),
-            error.is_none() && self.saves.modal.is_none(),
+            player.error().is_none() && self.saves.modal.is_none(),
         ) {
             self.message = error.to_string();
         }
@@ -177,7 +176,7 @@ impl Gavnel {
             .ctx()
             .data(|data| data.get_temp::<egui::Rect>(egui::Id::unique("video-popup-rect")));
         player.set_occlusion(video, ui.ctx().pixels_per_point(), popup);
-        if let Some(error) = error {
+        if let Some(error) = player.error() {
             ui.painter().text(
                 video.center(),
                 egui::Align2::CENTER_CENTER,
@@ -185,6 +184,9 @@ impl Gavnel {
                 egui::FontId::proportional(13.0),
                 MUTED,
             );
+        } else if !player.ready() {
+            let rect = egui::Rect::from_center_size(video.center(), Vec2::splat(28.0));
+            egui::Spinner::new().paint_at(ui, rect);
         }
         let mut state = playback_controls::State {
             duration: player.duration(),

@@ -14,15 +14,15 @@ mod trim;
 mod worker;
 use anyhow::{Context, Result, ensure};
 pub use frames::{filmstrip, frame};
-pub use inspect::{audio_in_file_order, combined_audio_position, probe};
+pub use inspect::{TrackLabels, audio_in_file_order, probe};
 pub use model::*;
 pub use render::estimated_size_mb;
 pub use self_test::run as self_test;
 use std::path::{Path, PathBuf};
 pub use worker::{MediaReply, MediaService};
 #[cfg(test)]
-pub(crate) fn self_test_fixture(path: &Path) -> Result<()> {
-    self_test::fixture(path, false)
+pub(crate) fn self_test_fixture(path: &Path, audio: bool) -> Result<()> {
+    self_test::fixture(path, audio)
 }
 
 pub fn preview_dimensions(project: &EditProject) -> (u32, u32, u32) {
