@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.3.14
+
+- Fix PC audio staying silent after a brief interruption on Windows 11 while the microphone continued recording.
+
 ## 0.3.13
 
 - Show a dismissible update banner with a shortcut to the update controls.

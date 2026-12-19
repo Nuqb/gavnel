@@ -71,11 +71,15 @@ impl CaptureTimeline {
         qpc_frame: i64,
         discontinuity: bool,
     ) -> i64 {
-        // GetBuffer's device position identifies consecutive source frames. Re-rounding
-        // every QPC timestamp can overlap packets or leave single-sample holes, creating
-        // periodic clicks even when the original stream is continuous.
+        // Windows process loopback can keep returning position zero even after
+        // losing packets, without flagging a discontinuity. Re-anchor on a gap
+        // of at least one packet so later audio doesn't trail the mixer forever.
+        // Ignore smaller timestamp jitter to keep continuous PCM sample-aligned.
+        let missed_packet = device_position == self.last_device
+            && qpc_frame.saturating_sub(self.next_frame) >= i64::from(frames);
+        let continuous = !discontinuity && !missed_packet && device_position >= self.last_device;
         let start = match self.anchor {
-            Some((origin, frame)) if !discontinuity && device_position >= self.last_device => {
+            Some((origin, frame)) if continuous => {
                 // Device positions remain in the native rate even when WASAPI
                 // converts buffer samples to our requested 48 kHz format.
                 let delta = (device_position - origin) as u128 * 48_000 / self.device_rate as u128;
@@ -260,5 +264,39 @@ impl Drop for Endpoint {
         unsafe {
             let _ = self.client.Stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_loopback_resumes_after_unreported_gap() {
+        let mut timeline = CaptureTimeline::default();
+        let mut segments = VecDeque::new();
+        // Process loopback can report zero for every device position.
+        // A 400 ms gap must not put new packets behind the mixer.
+        assert_eq!(timeline.place(0, 480, 0, false), 0);
+        let resumed = 480 + 19_200;
+        for n in 0..12 {
+            segments.push_back(Segment {
+                start: timeline.place(0, 480, resumed + n * 480, false),
+                frames: vec![[0.25; 2]; 480],
+            });
+        }
+        let mut block = [[0.0; 2]; 1024];
+        mix_segments(&mut segments, resumed, &mut block, 1.0, None);
+        assert!(block.iter().all(|frame| *frame == [0.25; 2]));
+    }
+
+    #[test]
+    fn stationary_position_ignores_timestamp_jitter_and_preserves_short_gaps() {
+        let mut timeline = CaptureTimeline::default();
+        assert_eq!(timeline.place(0, 480, 100, false), 100);
+        assert_eq!(timeline.place(0, 480, 581, false), 580);
+        assert_eq!(timeline.place(0, 480, 1059, false), 1060);
+        assert_eq!(timeline.place(0, 480, 2020, false), 2020);
+        assert_eq!(timeline.place(0, 480, 2501, false), 2500);
     }
 }
